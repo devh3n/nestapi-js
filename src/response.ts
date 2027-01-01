@@ -1,8 +1,8 @@
 /**
  * Read-only view of a successful API response.
  *
- * `data`, `meta` and `source` are deeply frozen. Read them directly, as in
- * `res.data.bmi`, or follow a dot path with {@link ApiResponse.get}.
+ * The response fields are read-only; nested values retain the mutability of
+ * the decoded JSON. Read `data` directly or follow a dot path with `get`.
  */
 export class ApiResponse {
   readonly #data: any;
@@ -10,15 +10,15 @@ export class ApiResponse {
   readonly #source: Readonly<Record<string, any>>;
 
   private constructor(data: unknown, meta: unknown, source: Record<string, unknown>) {
-    this.#data = deepFreeze(data);
-    this.#meta = deepFreeze(meta);
-    this.#source = deepFreeze(source);
+    this.#data = data;
+    this.#meta = meta;
+    this.#source = source;
     Object.freeze(this);
   }
 
   /**
    * Build a response from the decoded JSON of a successful answer. The values
-   * of `data`, `meta` and `source` are frozen in place, not copied.
+   * of `data`, `meta` and `source` are retained, not copied.
    */
   static fromObject(payload: Record<string, unknown>): ApiResponse {
     const { data, meta, source } = payload;
@@ -59,9 +59,9 @@ export class ApiResponse {
     return value;
   }
 
-  /** Whether `data` has this top-level key, or index if it is an array. */
+  /** Whether `data` has a non-null top-level key, or index if it is an array. */
   has(key: string | number): boolean {
-    return hasKey(this.#data, String(key));
+    return hasKey(this.#data, String(key)) && this.#data[String(key)] !== null;
   }
 
   /** The getters live on the prototype, so JSON.stringify would see nothing. */
@@ -87,23 +87,4 @@ function hasKey(value: unknown, key: string): boolean {
   }
 
   return isPlainObject(value) && Object.hasOwn(value, key);
-}
-
-// Iterative, because JSON can nest deeper than the call stack.
-function deepFreeze<T>(root: T): T {
-  const pending: unknown[] = [root];
-
-  while (pending.length > 0) {
-    const value = pending.pop();
-
-    if (typeof value === "object" && value !== null && !Object.isFrozen(value)) {
-      Object.freeze(value);
-
-      for (const item of Object.values(value)) {
-        pending.push(item);
-      }
-    }
-  }
-
-  return root;
 }

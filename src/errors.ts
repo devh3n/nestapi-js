@@ -15,7 +15,7 @@ export class ApiError extends Error {
 
   /**
    * Value of `error.details`: an array for `PARAM_NOT_FOUND`, an object with
-   * keys like `query.age` for `VALIDATION_ERROR`.
+   * keys like `query.age` for `INVALID_PARAM_VALUE`.
    */
   readonly details: unknown;
 
@@ -32,12 +32,37 @@ export class ServiceNotFoundError extends ApiError {
   override name = "ServiceNotFoundError";
 }
 
-/** PARAM_NOT_FOUND or VALIDATION_ERROR: the server rejected the parameters. */
+/** BAD_REQUEST: the request is malformed or invalid. */
+export class BadRequestError extends ApiError {
+  override name = "BadRequestError";
+}
+
+/** UNAUTHORIZED: the API key is invalid or missing. */
+export class UnauthorizedError extends ApiError {
+  override name = "UnauthorizedError";
+}
+
+/** FORBIDDEN: the request is not allowed. */
+export class ForbiddenError extends ApiError {
+  override name = "ForbiddenError";
+}
+
+/** PARAM_NOT_FOUND or INVALID_PARAM_VALUE: the server rejected the parameters. */
 export class ValidationError extends ApiError {
   override name = "ValidationError";
 }
 
-/** RATE_LIMITED or RATE_LIMIT_EXCEEDED. */
+/** UPSTREAM_UNAVAILABLE: the upstream service is unavailable. */
+export class UpstreamUnavailableError extends ApiError {
+  override name = "UpstreamUnavailableError";
+}
+
+/** EMPTY_ANSWER: the request succeeded but returned no data. */
+export class EmptyAnswerError extends ApiError {
+  override name = "EmptyAnswerError";
+}
+
+/** Optional specialization for applications that want to represent rate limits. */
 export class RateLimitError extends ApiError {
   override name = "RateLimitError";
 }

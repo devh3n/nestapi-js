@@ -3,11 +3,15 @@ import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import {
   ApiError,
   ApiResponse,
+  BadRequestError,
+  EmptyAnswerError,
+  ForbiddenError,
   NestApi,
-  RateLimitError,
   ServerError,
   ServiceNotFoundError,
   TransportError,
+  UnauthorizedError,
+  UpstreamUnavailableError,
   ValidationError,
 } from "../src/index.js";
 import type { NestApiOptions, ServiceMethod } from "../src/index.js";
@@ -16,7 +20,7 @@ const OK =
   '{"success":true,"data":{"bmi":22.86,"input":{"age":30,"note":null},' +
   '"items":[{"id":7}]},"meta":{"page":2},"source":{"name":"NestAPI","version":"3.0.0"}}';
 
-const ROOT = "https://open.nestapi.ir";
+const ROOT = "https://api.nestapi.ir";
 
 type Body = string | Uint8Array<ArrayBuffer>;
 
@@ -53,8 +57,8 @@ afterEach(() => {
 
 describe("routing", () => {
   it.each([
-    ["ip_info", "ip-info"],
-    ["search_shazam", "search-shazam"],
+    ["ipInfo", "ip-info"],
+    ["searchShazam", "search-shazam"],
     ["ipInfo", "ip-info"],
     ["chatAi", "chat-ai"],
     ["ChatAi", "chat-ai"],
@@ -63,17 +67,29 @@ describe("routing", () => {
     ["Bmi", "bmi"],
     ["num2words", "num2words"],
     ["soundcloudDownloadV2", "soundcloud-download-v2"],
-    ["soundcloud_download_v2", "soundcloud-download-v2"],
-    ["a__b", "a--b"],
+    ["soundcloud_download_v2", "soundcloud_download_v2"],
+    ["a__b", "a__b"],
+    ["ÉxampleA", "%C3%89xample-a"],
     ["Then", "then"],
   ])("turns %s into %s", async (method, route) => {
     const server = fake();
 
     await server.api()[method]!();
 
-    expect(server.url).toBe(`${ROOT}/apis-1/${route}`);
-    expect(server.calls[0]?.init.method).toBe("GET");
+    expect(server.url).toBe(`${ROOT}/v1/${route}`);
+    expect(server.calls[0]?.init.method).toBe("POST");
   });
+
+  it.each(["_x", "__x", "_", "__wrapped__"])(
+    "keeps PHP-compatible underscore route %s",
+    async (route) => {
+      const server = fake();
+
+      await server.api()[route]!();
+
+      expect(server.url).toBe(`${ROOT}/v1/${route}`);
+    },
+  );
 
   it("sends nothing until a service is called", () => {
     const server = fake();
@@ -90,7 +106,7 @@ describe("routing", () => {
 
     await bmi({ age: 30 });
 
-    expect(server.url).toBe(`${ROOT}/apis-1/bmi?age=30`);
+    expect(server.url).toBe(`${ROOT}/v1/bmi?age=30`);
   });
 
   it("keeps detached public methods working", async () => {
@@ -98,23 +114,26 @@ describe("routing", () => {
     const { call, request, version } = server.api();
 
     await call("bmi");
-    expect(server.url).toBe(`${ROOT}/apis-1/bmi`);
+    expect(server.url).toBe(`${ROOT}/v1/bmi`);
 
     await request("POST", "bmi");
     expect(server.calls[1]?.init.method).toBe("POST");
 
     await version(2).bmi();
-    expect(server.url).toBe(`${ROOT}/apis-2/bmi`);
+    expect(server.url).toBe(`${ROOT}/v2/bmi`);
   });
 
-  it.each([
-    "then",
-    "toJSON",
-    "_x",
-    "__x",
-    "_",
-    "__wrapped__",
-  ])("does not treat %s as a service", (name) => {
+  it("matches PHP's case-insensitive public method names", async () => {
+    const server = fake();
+    const api = server.api() as unknown as Record<string, (...args: unknown[]) => Promise<ApiResponse>>;
+
+    await api["CALL"]!("exact-route");
+
+    expect(server.url).toBe(`${ROOT}/v1/exact-route`);
+    expect(server.calls[0]?.init.method).toBe("POST");
+  });
+
+  it.each(["then", "toJSON"])("does not treat %s as a service", (name) => {
     const api = fake().api() as unknown as Record<string, unknown>;
 
     expect(api[name]).toBeUndefined();
@@ -153,7 +172,14 @@ describe("routing", () => {
   it("exposes only the documented public names", () => {
     const names = Object.getOwnPropertyNames(NestApi.prototype);
 
-    expect(names.sort()).toEqual(["call", "constructor", "request", "version"]);
+    expect(names.sort()).toEqual([
+      "call",
+      "constructor",
+      "request",
+      "version",
+      "withApiKey",
+      "withVersion",
+    ]);
     expect(Object.keys(new NestApi())).toEqual([]);
   });
 });
@@ -207,7 +233,7 @@ describe("parameters", () => {
 
     await server.api().bmi({ age: 30, weight: 70, height: 175 });
 
-    expect(server.url).toBe(`${ROOT}/apis-1/bmi?age=30&weight=70&height=175`);
+    expect(server.url).toBe(`${ROOT}/v1/bmi?age=30&weight=70&height=175`);
   });
 
   it("allows calling without arguments", async () => {
@@ -217,8 +243,8 @@ describe("parameters", () => {
     await server.api().bmi({});
 
     expect(server.calls.map((call) => call.url)).toEqual([
-      `${ROOT}/apis-1/bmi`,
-      `${ROOT}/apis-1/bmi`,
+      `${ROOT}/v1/bmi`,
+      `${ROOT}/v1/bmi`,
     ]);
   });
 
@@ -233,9 +259,9 @@ describe("parameters", () => {
   it("does not confuse a service input called key with a license key", async () => {
     const server = fake();
 
-    await server.api().search_shazam({ key: "abc" });
+    await server.api().searchShazam({ key: "abc" });
 
-    expect(server.url).toBe(`${ROOT}/apis-1/search-shazam?key=abc`);
+    expect(server.url).toBe(`${ROOT}/v1/search-shazam?key=abc`);
   });
 
   class Custom {
@@ -335,7 +361,7 @@ describe("parameters", () => {
 
     await server.api().foo({ a: null, b: undefined, c: [], d: {} });
 
-    expect(server.url).toBe(`${ROOT}/apis-1/foo`);
+    expect(server.url).toBe(`${ROOT}/v1/foo`);
   });
 
   it("sends arrays as repeated keys", async () => {
@@ -344,6 +370,13 @@ describe("parameters", () => {
     await server.api().foo({ ids: [1, 2], flags: [true, false], empty: [] });
 
     expect(server.query).toBe("ids=1&ids=2&flags=true&flags=false");
+  });
+
+  it("rejects numeric top-level parameter names", async () => {
+    const server = fake();
+
+    await expect(server.api().foo({ 0: "x" })).rejects.toBeInstanceOf(TypeError);
+    expect(server.calls).toEqual([]);
   });
 
   it("sends nested objects with encoded brackets", async () => {
@@ -365,6 +398,14 @@ describe("parameters", () => {
       ["x[0][a]", "1"],
       ["x[1][a]", "2"],
     ]);
+  });
+
+  it("flattens nested scalar lists into repeated keys", async () => {
+    const server = fake();
+
+    await server.api().foo({ values: [[1, 2], [3]] });
+
+    expect(server.query).toBe("values%5B0%5D=1&values%5B0%5D=2&values%5B1%5D=3");
   });
 
   it("encodes spaces as %20 and Persian text as UTF-8", async () => {
@@ -440,11 +481,11 @@ describe("public methods", () => {
     const api = server.api();
 
     await api.call("MobileSearch", { q: "x" });
-    expect(server.url).toBe(`${ROOT}/apis-1/MobileSearch?q=x`);
+    expect(server.url).toBe(`${ROOT}/v1/MobileSearch?q=x`);
 
     await api.call("snake_case");
-    expect(server.url).toBe(`${ROOT}/apis-1/snake_case`);
-    expect(server.calls[0]?.init.method).toBe("GET");
+    expect(server.url).toBe(`${ROOT}/v1/snake_case`);
+    expect(server.calls[0]?.init.method).toBe("POST");
   });
 
   it.each([
@@ -462,7 +503,7 @@ describe("public methods", () => {
 
     await server.api().call(service);
 
-    expect(server.url).toBe(`${ROOT}/apis-1/${service}`);
+    expect(server.url).toBe(`${ROOT}/v1/${service}`);
   });
 
   it("does not let a service name change the URL", async () => {
@@ -470,7 +511,7 @@ describe("public methods", () => {
 
     await server.api().call("a b?x=1#y", { q: 1 });
 
-    expect(server.url).toBe(`${ROOT}/apis-1/a%20b%3Fx%3D1%23y?q=1`);
+    expect(server.url).toBe(`${ROOT}/v1/a%20b%3Fx%3D1%23y?q=1`);
   });
 
   it("keeps a slash in a service name", async () => {
@@ -478,7 +519,7 @@ describe("public methods", () => {
 
     await server.api().call("group/sub");
 
-    expect(server.url).toBe(`${ROOT}/apis-1/group/sub`);
+    expect(server.url).toBe(`${ROOT}/v1/group/sub`);
   });
 
   it("request() uppercases the method and keeps params in the query", async () => {
@@ -488,7 +529,7 @@ describe("public methods", () => {
 
     const call = server.calls[0];
     expect(call?.init.method).toBe("POST");
-    expect(call?.url).toBe(`${ROOT}/apis-1/upload-file?a=1`);
+    expect(call?.url).toBe(`${ROOT}/v1/upload-file?a=1`);
     expect(call?.init.body).toBeUndefined();
   });
 
@@ -506,6 +547,32 @@ describe("public methods", () => {
   it("has no close()", () => {
     expect(Object.getOwnPropertyNames(NestApi.prototype)).not.toContain("close");
   });
+
+  it("sends an optional bearer token", async () => {
+    const server = fake();
+    const api = new NestApi({ apikey: "key-123", fetch: server.fetch });
+
+    await api.call("bmi");
+
+    expect(server.calls[0]?.init.headers).toEqual({
+      Accept: "application/json",
+      Authorization: "Bearer key-123",
+    });
+  });
+
+  it("withApiKey() returns a copy and leaves the original unauthenticated", async () => {
+    const server = fake();
+    const api = new NestApi({ fetch: server.fetch });
+    const authenticated = api.withApiKey("key-123");
+
+    expect(authenticated).not.toBe(api);
+    await authenticated.bmi();
+    await api.bmi();
+
+    expect(server.calls[0]?.init.headers).toMatchObject({ Authorization: "Bearer key-123" });
+    expect(server.calls[1]?.init.headers).toEqual({ Accept: "application/json" });
+    expect(() => api.withApiKey("  ")).toThrow(TypeError);
+  });
 });
 
 describe("version", () => {
@@ -514,7 +581,7 @@ describe("version", () => {
 
     await new NestApi({ fetch: server.fetch }).bmi();
 
-    expect(server.url).toBe(`${ROOT}/apis-1/bmi`);
+    expect(server.url).toBe(`${ROOT}/v1/bmi`);
   });
 
   it("can be set in the constructor", async () => {
@@ -522,7 +589,7 @@ describe("version", () => {
 
     await server.api(2).bmi();
 
-    expect(server.url).toBe(`${ROOT}/apis-2/bmi`);
+    expect(server.url).toBe(`${ROOT}/v2/bmi`);
   });
 
   it("version() returns a copy and leaves the original unchanged", async () => {
@@ -533,16 +600,30 @@ describe("version", () => {
     expect(other).not.toBe(api);
 
     await other.bmi();
-    expect(server.url).toBe(`${ROOT}/apis-3/bmi`);
+    expect(server.url).toBe(`${ROOT}/v3/bmi`);
 
     await api.bmi();
-    expect(server.url).toBe(`${ROOT}/apis-1/bmi`);
+    expect(server.url).toBe(`${ROOT}/v1/bmi`);
 
     await other.version(4).version(5).bmi();
-    expect(server.url).toBe(`${ROOT}/apis-5/bmi`);
+    expect(server.url).toBe(`${ROOT}/v5/bmi`);
 
     await other.bmi();
-    expect(server.url).toBe(`${ROOT}/apis-3/bmi`);
+    expect(server.url).toBe(`${ROOT}/v3/bmi`);
+  });
+
+  it("withVersion() returns the same immutable version copy", async () => {
+    const server = fake();
+    const api = server.api();
+    const other = api.withVersion(3);
+
+    expect(other).not.toBe(api);
+    await other.bmi();
+    await api.bmi();
+    expect(server.calls.map((call) => call.url)).toEqual([
+      `${ROOT}/v3/bmi`,
+      `${ROOT}/v1/bmi`,
+    ]);
   });
 
   it("copies keep the fetch and the settings", async () => {
@@ -551,7 +632,7 @@ describe("version", () => {
 
     await api.version(2).call("bmi");
 
-    expect(server.url).toBe("https://example.test/proxy/apis-2/bmi");
+    expect(server.url).toBe("https://example.test/proxy/v2/bmi");
   });
 
   it("copies keep the default timeout", async () => {
@@ -588,7 +669,7 @@ describe("version", () => {
     ["Infinity", Number.POSITIVE_INFINITY],
     ["negative Infinity", Number.NEGATIVE_INFINITY],
     ['"1"', "1"],
-    ['"apis-1"', "apis-1"],
+    ['"v1"', "v1"],
     ["true", true],
     ["null", null],
     ["an object", {}],
@@ -613,7 +694,7 @@ describe("version", () => {
     await api.bmi();
     await api.bmi();
 
-    expect(server.url).toBe(`${ROOT}/apis-1/bmi`);
+    expect(server.url).toBe(`${ROOT}/v1/bmi`);
   });
 });
 
@@ -625,17 +706,17 @@ describe("configuration", () => {
     const result = await new NestApi().bmi();
 
     expect(result).toBeInstanceOf(ApiResponse);
-    expect(fetch.mock.calls[0]?.[0]).toBe(`${ROOT}/apis-1/bmi`);
+    expect(fetch.mock.calls[0]?.[0]).toBe(`${ROOT}/v1/bmi`);
   });
 
   it("strips the trailing slash of baseUrl", async () => {
     const server = fake();
 
     await new NestApi({ baseUrl: "https://example.test/", fetch: server.fetch }).bmi();
-    expect(server.url).toBe("https://example.test/apis-1/bmi");
+    expect(server.url).toBe("https://example.test/v1/bmi");
 
     await new NestApi({ baseUrl: "https://example.test//", fetch: server.fetch }).bmi();
-    expect(server.url).toBe("https://example.test/apis-1/bmi");
+    expect(server.url).toBe("https://example.test/v1/bmi");
   });
 
   it("rejects options that are not an object", () => {
@@ -680,6 +761,10 @@ describe("configuration", () => {
     expect(timeout).toHaveBeenCalledWith(30000);
     expect(fetch.mock.calls[0]?.[1].signal).toBeInstanceOf(AbortSignal);
     timeout.mockRestore();
+  });
+
+  it("rejects a non-positive timeout before making requests", () => {
+    expect(() => new NestApi({ timeout: 0 })).toThrow(RangeError);
   });
 
   it("does not apply the timeout to an injected fetch", async () => {
@@ -739,29 +824,18 @@ describe("ApiResponse", () => {
     }).toThrow(TypeError);
   });
 
-  it("deeply freezes data, meta and source", async () => {
+  it("leaves nested response values mutable", async () => {
     const res = await respond(
       '{"success":true,"data":{"a":{"b":[{"c":1}]}},"meta":{"d":{"e":1}},"source":{"f":{"g":1}}}',
     );
 
-    expect(Object.isFrozen(res.data)).toBe(true);
-    expect(Object.isFrozen(res.data.a)).toBe(true);
-    expect(Object.isFrozen(res.data.a.b)).toBe(true);
-    expect(Object.isFrozen(res.data.a.b[0])).toBe(true);
-    expect(Object.isFrozen(res.meta.d)).toBe(true);
-    expect(Object.isFrozen(res.source["f"])).toBe(true);
-
-    expect(() => {
-      res.data.a.b[0].c = 2;
-    }).toThrow(TypeError);
-    expect(() => res.data.a.b.push(1)).toThrow(TypeError);
-  });
-
-  it("freezes data nested deeper than the call stack", async () => {
-    const depth = 200000;
-    const res = await respond(`{"success":true,"data":${"[".repeat(depth)}${"]".repeat(depth)}}`);
-
-    expect(Array.isArray(res.data)).toBe(true);
+    res.data.a.b[0].c = 2;
+    res.data.a.b.push({ c: 3 });
+    res.meta.d.e = 2;
+    res.source["f"].g = 2;
+    expect(res.data.a.b).toEqual([{ c: 2 }, { c: 3 }]);
+    expect(res.meta.d.e).toBe(2);
+    expect(res.source["f"].g).toBe(2);
   });
 
   it("fromObject() fills in missing fields", () => {
@@ -781,7 +855,7 @@ describe("ApiResponse", () => {
     const res = ApiResponse.fromObject({ source });
 
     expect(res.source).toEqual({});
-    expect(Object.isFrozen(res.source)).toBe(true);
+    expect(res.source).toEqual({});
   });
 
   it("get() reads dot paths with a default", async () => {
@@ -813,10 +887,10 @@ describe("ApiResponse", () => {
     expect(res.has("input.age")).toBe(false);
   });
 
-  it("has() is true for a key holding null", async () => {
+  it("has() is false for a key holding null", async () => {
     const res = await respond('{"success":true,"data":{"a":null},"source":{}}');
 
-    expect(res.has("a")).toBe(true);
+    expect(res.has("a")).toBe(false);
     expect(res.get("a", "d")).toBeNull();
   });
 
@@ -892,17 +966,24 @@ describe("errors", () => {
   it.each<[string, number, typeof ApiError]>([
     ["NOT_FOUND", 404, ServiceNotFoundError],
     ["PARAM_NOT_FOUND", 400, ValidationError],
-    ["VALIDATION_ERROR", 422, ValidationError],
-    ["RATE_LIMITED", 429, RateLimitError],
-    ["RATE_LIMIT_EXCEEDED", 429, RateLimitError],
+    ["INVALID_PARAM_VALUE", 400, ValidationError],
+    ["BAD_REQUEST", 400, BadRequestError],
+    ["UNAUTHORIZED", 401, UnauthorizedError],
+    ["FORBIDDEN", 403, ForbiddenError],
+    ["UPSTREAM_UNAVAILABLE", 503, UpstreamUnavailableError],
+    ["EMPTY_ANSWER", 503, EmptyAnswerError],
+    ["INTERNAL_ERROR", 400, ServerError],
     ["NOT_FOUND", 500, ServiceNotFoundError],
-    ["VALIDATION_ERROR", 502, ValidationError],
-    ["RATE_LIMITED", 503, RateLimitError],
+    ["VALIDATION_ERROR", 422, ApiError],
+    ["RATE_LIMITED", 429, ApiError],
+    ["RATE_LIMIT_EXCEEDED", 429, ApiError],
+    ["VALIDATION_ERROR", 502, ServerError],
+    ["RATE_LIMITED", 503, ServerError],
     ["DATABASE_ERROR", 500, ServerError],
     ["SERVICE_UNAVAILABLE", 503, ServerError],
     ["VOICES_FETCH_FAILED", 502, ServerError],
     ["INVALID_IP", 400, ApiError],
-    ["FORBIDDEN", 403, ApiError],
+    ["FORBIDDEN", 403, ForbiddenError],
     ["SOMETHING", 499, ApiError],
     ["constructor", 400, ApiError],
     ["__proto__", 500, ServerError],
@@ -925,20 +1006,20 @@ describe("errors", () => {
   });
 
   it("depends on the code, not the message", async () => {
-    const body = '{"success":false,"error":{"code":"VALIDATION_ERROR","message":"Route not found"}}';
+    const body = '{"success":false,"error":{"code":"INVALID_PARAM_VALUE","message":"Route not found"}}';
 
     await expect(respond(body, 400)).rejects.toBeInstanceOf(ValidationError);
   });
 
   it("treats success: false with status 200 as an error", async () => {
-    const body = '{"success":false,"error":{"code":"VALIDATION_ERROR","message":"m"}}';
+    const body = '{"success":false,"error":{"code":"PARAM_NOT_FOUND","message":"m"}}';
 
     await expect(respond(body)).rejects.toBeInstanceOf(ValidationError);
   });
 
   it("keeps object details", async () => {
     const body =
-      '{"success":false,"error":{"code":"VALIDATION_ERROR","message":"m","details":{"query.age":"too big"}}}';
+      '{"success":false,"error":{"code":"INVALID_PARAM_VALUE","message":"m","details":{"query.age":"too big"}}}';
 
     await expect(respond(body, 422)).rejects.toMatchObject({
       details: { "query.age": "too big" },
@@ -1115,6 +1196,8 @@ describe("types", () => {
     expectTypeOf(api.call("x", { a: 1 })).toEqualTypeOf<Promise<ApiResponse>>();
     expectTypeOf(api.request("POST", "x", { a: 1 })).toEqualTypeOf<Promise<ApiResponse>>();
     expectTypeOf(api.version(2)).toEqualTypeOf<NestApi>();
+    expectTypeOf(api.withVersion(2)).toEqualTypeOf<NestApi>();
+    expectTypeOf(api.withApiKey("key")).toEqualTypeOf<NestApi>();
     expectTypeOf(api.version(2).anyService()).toEqualTypeOf<Promise<ApiResponse>>();
 
     expectTypeOf(api.then).toEqualTypeOf<undefined>();

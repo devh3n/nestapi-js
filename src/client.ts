@@ -1,14 +1,18 @@
 import {
   ApiError,
-  RateLimitError,
+  BadRequestError,
+  EmptyAnswerError,
+  ForbiddenError,
   ServerError,
   ServiceNotFoundError,
   TransportError,
+  UnauthorizedError,
+  UpstreamUnavailableError,
   ValidationError,
 } from "./errors.js";
 import { ApiResponse, isPlainObject } from "./response.js";
 
-const DEFAULT_BASE_URL = "https://open.nestapi.ir";
+const DEFAULT_BASE_URL = "https://api.nestapi.ir";
 
 const DEFAULT_TIMEOUT = 30000;
 
@@ -16,20 +20,30 @@ const HEADERS = { Accept: "application/json" };
 
 // A Map, so that codes like "constructor" find nothing.
 const ERROR_CLASSES = new Map<string, typeof ApiError>([
+  ["BAD_REQUEST", BadRequestError],
   ["NOT_FOUND", ServiceNotFoundError],
   ["PARAM_NOT_FOUND", ValidationError],
-  ["VALIDATION_ERROR", ValidationError],
-  ["RATE_LIMITED", RateLimitError],
-  ["RATE_LIMIT_EXCEEDED", RateLimitError],
+  ["INVALID_PARAM_VALUE", ValidationError],
+  ["UNAUTHORIZED", UnauthorizedError],
+  ["FORBIDDEN", ForbiddenError],
+  ["UPSTREAM_UNAVAILABLE", UpstreamUnavailableError],
+  ["EMPTY_ANSWER", EmptyAnswerError],
+  ["INTERNAL_ERROR", ServerError],
 ]);
 
-const PUBLIC_METHODS = ["call", "request", "version"] as const;
+const PUBLIC_METHODS = ["call", "request", "version", "withVersion", "withApiKey"] as const;
+const PUBLIC_METHODS_BY_LOWERCASE = new Map(
+  PUBLIC_METHODS.map((name) => [name.toLowerCase(), name]),
+);
 
 // Fatal, so that invalid UTF-8 is a bad body rather than replacement characters.
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
 export interface NestApiOptions {
-  /** API version; the `apis-` prefix is added automatically. Defaults to 1. */
+  /** Optional bearer token. */
+  apikey?: string | null;
+
+  /** API version; used as the `/vN/` path prefix. Defaults to 1. */
   version?: number;
 
   /** Root of the API. */
@@ -52,6 +66,7 @@ export interface ServiceMethod {
 }
 
 interface ClientState {
+  readonly apikey: string;
   readonly version: number;
   readonly baseUrl: string;
   readonly timeout: number;
@@ -63,10 +78,17 @@ const states = new WeakMap<object, ClientState>();
 
 const routing: ProxyHandler<NestApiClient> = {
   get(target, key, receiver) {
+    if (typeof key === "symbol") {
+      return Reflect.get(target, key, receiver);
+    }
+
+    const publicMethod = PUBLIC_METHODS_BY_LOWERCASE.get(key.toLowerCase());
+    if (publicMethod !== undefined) {
+      return Reflect.get(target, publicMethod, receiver);
+    }
+
     if (
-      typeof key === "symbol" ||
       key in target ||
-      key.startsWith("_") ||
       key === "then" ||
       key === "toJSON"
     ) {
@@ -93,12 +115,12 @@ const routing: ProxyHandler<NestApiClient> = {
  * come and go without changes here. Getting a property sends nothing; only the
  * call does.
  *
- *     await api.ip_info({ ip: "8.8.8.8" });  // GET /apis-1/ip-info?ip=8.8.8.8
- *     await api.ipInfo({ ip: "8.8.8.8" });   // the same route
+ *     await api.ipInfo({ ip: "8.8.8.8" });  // POST /v1/ip-info?ip=8.8.8.8
  *
- * Names starting with `_` are never services. Services named `call`, `request`,
- * `version`, `then`, `toJSON`, or after a member of `Object.prototype` such as
- * `constructor` or `toString`, must be reached through {@link call}, e.g.
+ * The public method names (`call`, `request`, `version`, `withVersion`, and
+ * `withApiKey`) are case-insensitive like PHP methods. Services named `then`,
+ * `toJSON`, or after a member of `Object.prototype` such as `constructor` or
+ * `toString` must be reached through {@link call}, e.g.
  * `await api.call("version")`.
  */
 class NestApiClient {
@@ -108,23 +130,29 @@ class NestApiClient {
     }
 
     const {
+      apikey = null,
       version = 1,
       baseUrl = DEFAULT_BASE_URL,
       timeout = DEFAULT_TIMEOUT,
       fetch,
     } = options as NestApiOptions;
 
+    if (apikey !== null && typeof apikey !== "string") {
+      throw new TypeError("API key must be a string or null.");
+    }
+
     return bind(this, {
+      apikey: apikey ?? "",
       version: checkVersion(version),
       baseUrl: baseUrl.replace(/\/+$/, ""),
-      timeout,
+      timeout: fetch === undefined ? checkTimeout(timeout) : timeout,
       fetch: fetch ?? undefined,
     });
   }
 
-  /** GET a service by its exact route name, without any conversion. */
+  /** POST a service by its exact route name, without any conversion. */
   call(service: string, params?: object): Promise<ApiResponse> {
-    return this.request("GET", service, params);
+    return this.request("POST", service, params);
   }
 
   /** Send any HTTP method. Parameters still go in the query string. */
@@ -135,7 +163,11 @@ class NestApiClient {
 
     const state = states.get(this) as ClientState;
     const url = buildUrl(state, service, params);
-    const init: RequestInit = { method: method.toUpperCase(), headers: HEADERS };
+    const headers: Record<string, string> = { ...HEADERS };
+    if (state.apikey !== "") {
+      headers["Authorization"] = `Bearer ${state.apikey}`;
+    }
+    const init: RequestInit = { method: method.toUpperCase(), headers };
 
     let status: number;
     let body: ArrayBuffer;
@@ -157,13 +189,30 @@ class NestApiClient {
     return parse(body, status);
   }
 
-  /** Return a copy bound to another API version; this instance is unchanged. */
+  /** @deprecated Use withVersion() instead. */
   version(version: number): this {
     const state = states.get(this) as ClientState;
     const checked = checkVersion(version);
     const copy = Object.assign(Object.create(Object.getPrototypeOf(this)), this);
 
     return bind(copy, { ...state, version: checked }) as this;
+  }
+
+  /** Return a copy bound to another API version; this instance is unchanged. */
+  withVersion(version: number): this {
+    return this.version(version);
+  }
+
+  /** Return a copy bound to another API key; this instance is unchanged. */
+  withApiKey(apikey: string): this {
+    if (typeof apikey !== "string" || apikey.trim() === "") {
+      throw new TypeError("API key cannot be empty.");
+    }
+
+    const state = states.get(this) as ClientState;
+    const copy = Object.assign(Object.create(Object.getPrototypeOf(this)), this);
+
+    return bind(copy, { ...state, apikey }) as this;
   }
 }
 
@@ -180,16 +229,16 @@ type Services = {
 /**
  * Dynamic NestAPI client; see {@link NestApiClient}.
  *
- * Services named `call`, `request`, `version`, `then`, `toJSON`, or after a
- * member of `Object.prototype`, must be reached through `api.call()`.
+ * Services named `call`, `request`, `version`, `withVersion`, or `withApiKey`,
+ * or after a member of `Object.prototype`, must be reached through `api.call()`.
  */
 export type NestApi = NestApiClient & Services;
 
 /**
  * Dynamic NestAPI client; see {@link NestApiClient}.
  *
- * Services named `call`, `request`, `version`, `then`, `toJSON`, or after a
- * member of `Object.prototype`, must be reached through `api.call()`.
+ * Services named `call`, `request`, `version`, `withVersion`, or `withApiKey`,
+ * or after a member of `Object.prototype`, must be reached through `api.call()`.
  */
 export const NestApi = NestApiClient as unknown as new (options?: NestApiOptions) => NestApi;
 
@@ -224,11 +273,18 @@ function checkVersion(version: unknown): number {
   return version;
 }
 
+function checkTimeout(timeout: unknown): number {
+  if (typeof timeout !== "number" || timeout <= 0) {
+    throw new RangeError("Timeout must be greater than zero.");
+  }
+
+  return timeout;
+}
+
 function toRoute(name: string): string {
-  return name
-    .replace(/\p{Lu}/gu, (char, index: number) => (index ? `-${char}` : char))
-    .replaceAll("_", "-")
-    .toLowerCase();
+  return name.replace(/[A-Z]/g, (char, index) =>
+    index ? `-${char.toLowerCase()}` : char.toLowerCase(),
+  );
 }
 
 function buildUrl(state: ClientState, service: string, params: object | undefined): string {
@@ -237,7 +293,7 @@ function buildUrl(state: ClientState, service: string, params: object | undefine
   }
 
   const path = service.split("/").map(encode).join("/");
-  const url = `${state.baseUrl}/apis-${state.version}/${path}`;
+  const url = `${state.baseUrl}/v${state.version}/${path}`;
   const query = buildQuery(params ?? {});
 
   return query ? `${url}?${query}` : url;
@@ -254,8 +310,14 @@ function buildQuery(params: object): string {
   const pairs: string[] = [];
 
   for (const [name, item] of Object.entries(params)) {
+    const numericName = Number(name);
+    if (Number.isSafeInteger(numericName) && String(numericName) === name) {
+      throw new TypeError("Parameters must be named.");
+    }
+
     for (const [key, value] of flatten(name, item)) {
-      pairs.push(`${encode(key)}=${encode(value)}`);
+      const encodedKey = encode(key).replace(/%5B\d+%5D$/g, "");
+      pairs.push(`${encodedKey}=${encode(value)}`);
     }
   }
 
@@ -269,9 +331,7 @@ function* flatten(key: string, value: unknown): Generator<[string, string]> {
 
   if (Array.isArray(value)) {
     for (const [index, item] of value.entries()) {
-      const nested = typeof item === "object" && item !== null;
-
-      yield* flatten(nested ? `${key}[${index}]` : key, item);
+      yield* flatten(`${key}[${index}]`, item);
     }
   } else if (isPlainObject(value)) {
     for (const [name, item] of Object.entries(value)) {

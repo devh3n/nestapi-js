@@ -11,11 +11,11 @@ The library contains no service names: any method you call becomes a route. New 
 
 ## Features
 
-- **Dynamic routing:** `api.ip_info()` and `api.ipInfo()` call `ip-info` with no per-service classes or models
+- **Dynamic routing:** `api.ipInfo()` calls `ip-info` with no per-service classes or models
 - **Promise based:** every request is async, so there is one `NestApi` class
 - **Plain object parameters**, with validation left to the server
-- **Immutable version switching** through `version()`
-- **Deeply frozen responses** with dot-path access
+- **Immutable API key and version switching** through `withApiKey()` and `withVersion()`
+- **Read-only response properties** with dot-path access
 - **Typed errors** mapped from the API's `error.code`
 - **No runtime dependencies:** built on `fetch`, for Node.js and the browser
 - **Written in TypeScript**, with ESM and CommonJS builds
@@ -71,12 +71,12 @@ main();
 
 ## Routing
 
-The route is built from the method name. Every `_` becomes `-`, every uppercase letter except the first starts a new `-` segment, and the result is lowercase.
+The route is built from the method name. Every ASCII uppercase letter except the first starts a new `-` segment, and the result is lowercase. Underscores are left unchanged.
 
 | Method | Route |
 |---|---|
-| `ip_info`, `ipInfo` | `ip-info` |
-| `search_shazam` | `search-shazam` |
+| `ipInfo` | `ip-info` |
+| `searchShazam` | `search-shazam` |
 | `chatAi`, `ChatAi` | `chat-ai` |
 | `chatAI` | `chat-a-i` |
 
@@ -86,7 +86,7 @@ Pass parameters as one plain object, or nothing at all. Anything else rejects wi
 
 ```js
 await api.bmi({ age: 30, weight: 70, height: 175 });
-await api.some_service();
+await api.someService();
 
 await api.bmi(30, 70);             // TypeError
 await api.bmi([30, 70]);           // TypeError
@@ -97,17 +97,17 @@ await api.bmi(new Map());          // TypeError
 ### Explicit calls
 
 ```js
-// GET with the exact route name, no conversion
+// POST with the exact route name, no conversion
 await api.call("ip-info", { ip: "8.8.8.8" });
 
 // Any other HTTP method; parameters still go in the query string
 await api.request("POST", "some-service", { a: 1 });
 ```
 
-The service name in `call()` and `request()` is URL-encoded and `/` is kept, so `?` or `#` cannot change the address.
+Dynamic calls and `call()` use POST; `request()` accepts any HTTP method. The service name in `call()` and `request()` is URL-encoded and `/` is kept, so `?` or `#` cannot change the address. Parameters are always put in the query string.
 
 > [!NOTE]
-> Services named `call`, `request`, `version`, `then`, `toJSON`, or after a member of `Object.prototype` such as `constructor`, `toString`, `valueOf` or `hasOwnProperty` cannot be reached as methods. Use `call()`, for example `api.call("version")`. The same goes for names starting with `_`.
+> Services named `call`, `request`, `version`, `withVersion`, or `withApiKey`, or after a member of `Object.prototype` such as `constructor`, `toString`, `valueOf` or `hasOwnProperty` cannot be reached as methods. Use `call()`, for example `api.call("version")`.
 
 Without these exceptions, `await api` and `JSON.stringify(api)` would send requests. With them, you can await the client, return it from an async function and pass it around like any other object.
 
@@ -125,18 +125,29 @@ Spaces are encoded as `%20`, and non-ASCII text is sent as UTF-8. Values with no
 
 ## Versions
 
-The default version is `1`, and the `apis-` prefix is added for you. `version()` returns a copy with the same `fetch` and settings, and leaves the original instance unchanged. It is synchronous, so its errors are thrown.
+The default version is `1`, and requests use `/v1/` paths. `withVersion()` returns a copy with the same `fetch` and settings, and leaves the original instance unchanged. The deprecated `version()` alias has the same behavior. These methods are synchronous, so their errors are thrown.
 
 ```js
 const api = new NestApi({ version: 2 });
 
-const v3 = api.version(3);
+const v3 = api.withVersion(3);
 
-await v3.bmi({ age: 30, weight: 70, height: 175 });  // /apis-3/bmi
-await api.bmi({ age: 30, weight: 70, height: 175 }); // /apis-2/bmi
+await v3.bmi({ age: 30, weight: 70, height: 175 });  // /v3/bmi
+await api.bmi({ age: 30, weight: 70, height: 175 }); // /v2/bmi
 ```
 
-An integer below `1` raises `RangeError`. Anything else that is not an integer raises `TypeError`, including `1.5`, `NaN`, `Infinity`, `"1"` and `"apis-1"`.
+An integer below `1` raises `RangeError`. Anything else that is not an integer raises `TypeError`, including `1.5`, `NaN`, `Infinity`, `"1"` and `"v1"`.
+
+## Authentication
+
+Pass `apikey` in the constructor to send an `Authorization: Bearer ...` header, or create an authenticated copy with `withApiKey()`:
+
+```js
+const api = new NestApi({ apikey: process.env.NESTAPI_KEY });
+const authenticatedApi = new NestApi().withApiKey("YOUR_API_KEY");
+```
+
+An empty key in the constructor sends no authorization header. `withApiKey()` rejects an empty or whitespace-only key; the original client is unchanged.
 
 There is no automatic "latest version" mode. The `source.version` field in responses is unrelated to the version in the URL.
 
@@ -161,11 +172,12 @@ result.has("bmi")            // true
 result.has("nope")           // false
 
 result.data = {}             // TypeError in strict mode
-result.data.bmi = 1          // TypeError in strict mode: deeply frozen
+result.data.bmi = 1          // Nested decoded values remain mutable
 ```
 
 - A key that exists with a null value gives `null`, not the default.
 - If `data` is not an object or array, `get()` returns the default and `has()` returns `false`.
+- `has()` follows PHP `isset()` semantics, so it returns `false` for a key whose value is `null`.
 - `get()` and `has()` only see the object's own keys, so `constructor`, `__proto__`, `toString` and an array's `length` count as missing.
 - `JSON.stringify(result)` gives `data`, `meta` and `source`.
 
@@ -176,10 +188,14 @@ Branch on `errorCode`, not on the message, because message text can change.
 | Error | Raised for |
 |---|---|
 | `ServiceNotFoundError` | `NOT_FOUND`: unknown service or API version |
-| `ValidationError` | `PARAM_NOT_FOUND`, `VALIDATION_ERROR` |
-| `RateLimitError` | `RATE_LIMITED`, `RATE_LIMIT_EXCEEDED` |
-| `ServerError` | Any other code with HTTP status 500 or above |
-| `ApiError` | Base class of the above, and any other code such as `INVALID_IP` |
+| `BadRequestError` | `BAD_REQUEST` |
+| `UnauthorizedError` | `UNAUTHORIZED` |
+| `ForbiddenError` | `FORBIDDEN` |
+| `ValidationError` | `PARAM_NOT_FOUND`, `INVALID_PARAM_VALUE` |
+| `UpstreamUnavailableError` | `UPSTREAM_UNAVAILABLE` |
+| `EmptyAnswerError` | `EMPTY_ANSWER` |
+| `ServerError` | `INTERNAL_ERROR`, or any other code with HTTP status 500 or above |
+| `ApiError` | Base class of the above and any other API error code |
 | `TransportError` | Network failure, timeout, unreadable or non-JSON body, or a body outside the API format |
 
 `TransportError` is separate from `ApiError`, so catch it as well if you want to handle every failure.
@@ -191,8 +207,8 @@ try {
   await api.bmi({ age: 500, weight: 70, height: 175 });
 } catch (error) {
   if (error instanceof ValidationError) {
-    error.errorCode;  // "VALIDATION_ERROR"
-    error.status;     // 422
+    error.errorCode;  // "INVALID_PARAM_VALUE"
+    error.status;     // 400
     error.details;    // { "query.age": "Must be less than or equal to 120" }
   } else if (error instanceof ApiError) {
     // Any other error reported by the API
@@ -202,7 +218,7 @@ try {
 }
 ```
 
-`details` is an array for `PARAM_NOT_FOUND` and an object for `VALIDATION_ERROR`.
+`details` is an array for `PARAM_NOT_FOUND` and an object for `INVALID_PARAM_VALUE`.
 
 ## Configuration
 
@@ -210,8 +226,9 @@ try {
 
 ```js
 const api = new NestApi({
+  apikey: process.env.NESTAPI_KEY,
   version: 1,
-  baseUrl: "https://open.nestapi.ir",
+  baseUrl: "https://api.nestapi.ir",
   timeout: 30000,             // Milliseconds, default fetch only
   fetch: myFetch,             // Optional
 });
